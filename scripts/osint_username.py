@@ -27,7 +27,6 @@ sherlock-project가 설치돼 있을 때만 동작한다. 미설치 시 결과�
 from __future__ import annotations
 
 import argparse
-import json
 import shutil
 import subprocess
 import sys
@@ -36,6 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collection_gate as gate  # noqa: E402
+from console_json import print_json  # noqa: E402
 
 RATE_LIMIT_MARKERS = ("429", "too many requests")
 
@@ -127,9 +127,8 @@ def main(argv: list[str] | None = None) -> int:
         status = "capped"
 
     if args.json:
-        print(json.dumps({"status": status, "scope": scope, "skipped": skipped,
-                          "interval_sec": limiter.interval, "results": results},
-                         ensure_ascii=False, indent=2))
+        print_json({"status": status, "scope": scope, "skipped": skipped,
+                    "interval_sec": limiter.interval, "results": results}, indent=2)
     else:
         print(f"[게이트] 상태 {status} · 범위: {scope}")
         if skipped:

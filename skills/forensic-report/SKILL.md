@@ -26,6 +26,8 @@ description: 포렌식 감정서/보고서 초안. 측정값만 채운다. 의�
 
 서식: `templates/forensic_report_template.md`. 초안은 `invoke_subagent` `Model: "flash"`, 선결론 점검은 `Model: "pro"`.
 
+측정값 뼈대는 먼저 `python scripts/report_draft.py <증거폴더> [--case-info …] [--hashes …]`로 만든다(해시·E01 대조·타임라인·선조사가 채워진 `보고서초안.md`, 근거 파일 `무결성검증.json`). 서술은 그 초안 위에 덧붙이고, 검증 시 `--evidence 무결성검증.json`을 넘긴다.
+
 ## Antigravity hard grounding (할루시네이션 차단)
 
 `gemini_hallucination_mitigation_deep_dive.md`의 전수 환각 억제 프로토콜을 강제합니다:
@@ -56,6 +58,8 @@ python scripts/korean_morph_forensic.py --evidence audit.json --report "보고�
 - 금지문구(`명백히 입증`, `법원에 유효`, `유출 확정`, `Timestomping으로 단정`, `court-admissible`) 포함 시 `FAIL`
 - Chain of Custody/시각이 없으면 `미측정`/`미확인`으로 둔다. 빈칸을 추측으로 채우지 않는다.
 - High-Fidelity 모드(`--high-fidelity`)에서는 증거 파일 및 `<evidence>` 인용 태그가 필수이며 70% 미달 시 차단됩니다.
+- 결론 문장마다 대상과 값을 같은 근거 레코드(JSON 객체 하나, 관찰 문장 하나, 텍스트 한 줄)에서 가져온다. 원문을 그대로 인용해도 결론이 한 레코드의 대상에 다른 레코드의 값을 붙이면(그 레코드에는 그 자리에 다른 값이 있음) `주장-근거 결합 불일치`(`--high-fidelity`에서 `FAIL`)이고, 결과 JSON `claim_binding`에 문장별 `bound`/`unbound`와 엇갈린 두 용어(`crossed`)가 남는다.
+- `PASS`는 위 자동 검사 범위의 통과일 뿐이다. 결론의 의미·타당성은 사람이 검토한다.
 
 ## 고위험 주장의 반박 기록 (debate)
 

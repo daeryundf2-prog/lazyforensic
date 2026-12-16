@@ -35,6 +35,12 @@ case_survey.py — 증거 디렉터리 통합 선조사 파이프라인
     python scripts/case_survey.py case/ --keywords "계좌,송금" --stt -o survey.json
     python scripts/case_survey.py case/ --markdown survey.md
 
+종료 코드:
+    0 = 모든 단계를 호출했고 폴더 열거가 완전함 (단계별 실패는 표준 오류와 processing_receipt에 기록)
+    1 = 폴더 열거 실패로 조사 범위 미확인 — report·manifest와 같은 코드, 표준 오류 한 줄,
+        receipt의 "Incomplete scope" 경고와 exit_code 1
+    2 = 사용법 오류 (폴더 없음, 출력 경로가 증거 폴더 안)
+
 알려진 한계:
 - 각 단계의 한계는 개별 스크립트와 docs/GAPS.md를 따른다.
 - 이 리포트는 '표면 조사'다 — 카빙·MFT·메모리 분석은 BYO 도구 영역.
@@ -54,6 +60,7 @@ KST = timezone(timedelta(hours=9))
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from processing_receipt import TOOL_VERSION, build_receipt, utc_now_iso
+from console_json import print_json  # noqa: E402
 
 
 def _load(name: str):
@@ -79,7 +86,13 @@ def _run_step(name: str, fn) -> dict:
         return {"status": "failed", "error": f"{type(e).__name__}: {e}"}
 
 
-def survey(root: Path, keywords: list[str], run_stt: bool, case_id=None, evidence_id=None) -> dict:
+def survey(root: Path, keywords: list[str], run_stt: bool, case_id=None, evidence_id=None,
+           manifest: dict | None = None, keyword_encoding: str | None = None,
+           keyword_encoding_source: str | None = None) -> dict:
+    """manifest: 호출자가 이미 계산한 evidence_manifest 형식 dict (같은 파일을 두 번 해시하지 않도록).
+    keyword_encoding_source: 운영자 지정 코덱의 출처('cli' 명령 인자, 'env' 환경설정). 코덱만 주면 'cli'."""
+    if keyword_encoding and not keyword_encoding_source:
+        keyword_encoding_source = "cli"
     started = utc_now_iso()
     root = root.resolve(strict=True)
     report: dict = {
@@ -90,13 +103,22 @@ def survey(root: Path, keywords: list[str], run_stt: bool, case_id=None, evidenc
     }
 
     def step_manifest():
+        if manifest is not None:
+            return manifest
         mod = _load("evidence_manifest")
-        m = mod.build_manifest(root)
-        return m
+        return mod.build_manifest(root)
     report["steps"]["manifest"] = _run_step("manifest", step_manifest)
 
-    # 단계별 rglob 반복을 피하기 위해 파일 목록을 한 번만 열거한다.
-    all_files = sorted(p for p in root.rglob("*") if p.is_file())
+    # 모든 단계가 매니페스트(해시 목록)와 같은 허용 파일 목록을 쓴다 — 링크 등 제외 항목을 다시 읽지 않는다.
+    listing = report["steps"]["manifest"].get("result")
+    if listing is None:
+        walk = _load("evidence_manifest").walk_evidence(root)
+        listing = {"files": [{"path": p.relative_to(root).as_posix()} for p in walk["files"]],
+                   "excluded": walk["excluded"], "enumeration_errors": walk["errors"]}
+    all_files = [root / f["path"] for f in listing["files"]]
+    report["scope"] = {"files": len(all_files), "excluded": listing.get("excluded", []),
+                       "enumeration_errors": listing.get("enumeration_errors", []),
+                       "complete": not listing.get("enumeration_errors")}
 
     def by_ext(exts):
         return [p for p in all_files if p.suffix.lower() in exts]
@@ -114,20 +136,29 @@ def survey(root: Path, keywords: list[str], run_stt: bool, case_id=None, evidenc
     if keywords:
         def step_keywords():
             mod = _load("keyword_report")
-            searched, results, skipped = [], [], []
-            for f in by_ext(mod.TEXT_EXTS):
-                hits, read_error = mod.search_file_result(f, keywords, context=0)
-                if read_error is not None:
-                    skipped.append({"file": str(f), "error": read_error})
-                    continue
-                searched.append(str(f))
-                if hits:
-                    results.append({"file": str(f), "sha256": mod.sha256_file(f),
-                                    "hit_count": len(hits), "hits": hits})
-            return {"keywords": keywords, "files_searched": len(searched),
+            # 검색 불가(읽기 실패·인코딩 판정 불가·텍스트 아님)는 '미검출'이 아니므로 검색 분모에서 뺀다.
+            found = mod.search_files(by_ext(mod.TEXT_EXTS), keywords, 0, keyword_encoding)
+            results = found["results"]
+            summary = mod.uncertain_summary(found)
+            return {"keywords": keywords, "encoding_requested": keyword_encoding,
+                    "encoding_source": keyword_encoding_source,
+                    "operator_codec": (mod.operator_codec_note(keyword_encoding, keyword_encoding_source)
+                                       if keyword_encoding else None),
+                    # 출력물에 분석 PC의 절대 경로를 남기지 않는다 — 증거 폴더가 있는 폴더에서 실행할 명령이다.
+                    "rerun_commands": mod.rerun_commands(summary, root.name, keywords, "report"),
+                    "files_searched": len(found["searched"]),
+                    "files_undecodable": len(found["undecodable"]),
+                    "files_read_failed": len(found["read_errors"]),
+                    "files_not_text": len(found["not_text"]),
+                    "files_partially_searched": len(found["partial"]),
+                    "files_mixed_encoding": len(found["mixed"]),
+                    "encodings": found["encodings"],
+                    **summary,
                     "total_hits": sum(r["hit_count"] for r in results),
-                    "status": "partial" if skipped else "complete",
-                    "skipped": skipped, "results": results}
+                    "status": found["status"],
+                    "skipped": found["read_errors"], "undecodable": found["undecodable"],
+                    "not_text": found["not_text"], "partially_searched": found["partial"],
+                    "mixed_encoding": found["mixed"], "results": results}
         report["steps"]["keywords"] = _run_step("keywords", step_keywords)
 
     def step_audio():
@@ -152,7 +183,7 @@ def survey(root: Path, keywords: list[str], run_stt: bool, case_id=None, evidenc
         Image = mod._require_pillow()
         if Image is None:
             raise RuntimeError("Pillow 없음 — image_similarity 생략")
-        records = mod.scan_dir(root, Image)
+        records = mod.scan_dir(root, Image, files=all_files)
         return {"image_files": len(records),
                 "similar_pairs": mod.find_pairs(records, 10)}
     report["steps"]["similar_images"] = _run_step("similar_images", step_images)
@@ -169,21 +200,21 @@ def survey(root: Path, keywords: list[str], run_stt: bool, case_id=None, evidenc
         mod = _load("dedup_files")
         files = [p for p in all_files if "__pycache__" not in p.parts]
         return {"exact_groups": mod.exact_dups(files),
-                "similar_groups": mod.similar_image_groups(root)}
+                "similar_groups": mod.similar_image_groups(root, files=all_files)}
     report["steps"]["dedup"] = _run_step("dedup", step_dedup)
 
     def step_archives():
         mod = _load("archive_survey")
         skipped: list[str] = []
-        records = mod.scan(root, skipped=skipped)
+        records = mod.scan(root, files=all_files, skipped=skipped)
         flagged = [m for r in records for m in r.get("members", []) if m["flags"]]
-        return {"archives": len(records), "flagged_members": len(flagged),
-                "skipped": skipped, "records": records}
+        return {"archives": len(records), "unreadable": sum(1 for r in records if mod.unreadable(r)),
+                "flagged_members": len(flagged), "skipped": skipped, "records": records}
     report["steps"]["archives"] = _run_step("archives", step_archives)
 
     def step_pdf():
         mod = _load("pdf_audit")
-        records = mod.scan(root)
+        records = mod.scan(root, files=all_files)
         return {"pdf_files": len(records),
                 "flagged": sum(1 for r in records
                                if r.get("suspicious") or r.get("encrypted")),
@@ -192,10 +223,17 @@ def survey(root: Path, keywords: list[str], run_stt: bool, case_id=None, evidenc
 
     def step_sqlite():
         mod = _load("sqlite_survey")
-        records = mod.scan(root)
+        records = mod.scan(root, files=all_files)
+        limited = [{"file": r["file"], "limitations": r["limitations"]}
+                   for r in records if r.get("limitations")]
         return {"db_files": len(records),
+                "unreadable": sum(1 for r in records if mod.unreadable(r)),
                 "broken": sum(1 for r in records
                               if r.get("is_sqlite") and not r.get("integrity_ok")),
+                # 열 수는 있었지만 마지막 커밋까지 취득했는지 확인하지 못한 DB (불완전 WAL·범위 밖 부수 파일)
+                "rows_unconfirmed": len(limited),
+                "status": "partial" if limited else "complete",
+                "limitations": limited,
                 "records": records}
     report["steps"]["sqlite"] = _run_step("sqlite", step_sqlite)
 
@@ -271,11 +309,16 @@ def survey(root: Path, keywords: list[str], run_stt: bool, case_id=None, evidenc
 
     warnings = [f"Incomplete stage: {name}" for name, stage in report["steps"].items()
                 if incomplete(stage)]
+    if not report["scope"]["complete"]:
+        warnings.insert(0, f"Incomplete scope: {len(report['scope']['enumeration_errors'])} folder(s) "
+                           "could not be enumerated; total file count unknown")
     report["processing_receipt"] = build_receipt(
         evidence_id or str(root), "case_survey", TOOL_VERSION, root,
         source_base=root, started_at=started, case_id=case_id,
         status="partial" if warnings else "complete", exit_code=None,
-        warnings=warnings, parameters={"keywords": keywords, "run_stt": run_stt},
+        warnings=warnings, parameters={"keywords": keywords, "keyword_encoding": keyword_encoding,
+                                       "keyword_encoding_source": keyword_encoding_source,
+                                       "run_stt": run_stt},
         limitations=["Directory source has no single-file SHA-256; use manifest entries",
                      "Stages are independent reads, not an atomic acquisition snapshot",
                      "Embedded receipt does not hash its enclosing JSON"],
@@ -303,15 +346,27 @@ def to_markdown(report: dict) -> str:
             continue
         r = step["result"]
         if key == "manifest":
-            lines.append(f"## {title}: {r['file_count']}개 파일")
+            scope = report.get("scope") or {}
+            lines.append(f"## {title}: {r['file_count']}개 파일"
+                         + ("" if scope.get("complete", True) else " (일부 폴더 열거 실패 — 전체 수 미확인)"))
+            for e in scope.get("excluded", []):
+                lines.append(f"- 제외: {e['path']} — {e['reason']}")
+            for e in scope.get("enumeration_errors", []):
+                lines.append(f"- 열거 실패: {e['path']} ({e['error']}) — 하위 파일 수 미확인")
         elif key == "pii":
             lines.append(f"## {title}: {r['total_pii']}건 탐지 ({r['files_scanned']}개 파일)")
             for h in r["hits"]:
                 lines.append(f"- {h['file']}: {h['pii_count']}건")
         elif key == "keywords":
-            lines.append(f"## {title}: {r['total_hits']}히트 ({r['files_searched']}개 파일 검색)")
+            lines.append(f"## {title}: {r['total_hits']}히트 ({r['files_searched']}개 파일 검색, "
+                         f"인코딩 판정 불가 {r['files_undecodable']}개, 읽기 실패 {r['files_read_failed']}개"
+                         f"{_load('keyword_report').scope_note(r)})")
             for res in r["results"]:
                 lines.append(f"- {res['file']}: {res['hit_count']}히트")
+            if r.get("operator_codec"):
+                lines.append(f"- {r['operator_codec']}")
+            for cmd in r.get("rerun_commands") or []:
+                lines.append(f"- 작성 코덱 확인 후 재검색: `{cmd}`")
         elif key == "audio":
             for s in r["surveys"]:
                 if s["status"] == "ok":
@@ -329,7 +384,7 @@ def to_markdown(report: dict) -> str:
             lines.append(f"## {title}: 정확 중복 {len(r['exact_groups'])}그룹, "
                          f"유사 이미지 {len(r['similar_groups'])}그룹")
         elif key == "archives":
-            lines.append(f"## {title}: {r['archives']}개 아카이브, "
+            lines.append(f"## {title}: 후보 {r['archives']}개(판독 불가 {r.get('unreadable', 0)}개), "
                          f"플래그 멤버 {r['flagged_members']}개")
             for rec in r["records"]:
                 for m in rec.get("members", []):
@@ -341,11 +396,18 @@ def to_markdown(report: dict) -> str:
                 for n in rec.get("notes", []):
                     lines.append(f"- {rec['file']}: {n}")
         elif key == "sqlite":
-            lines.append(f"## {title}: {r['db_files']}개 DB, 무결성 이상 {r['broken']}건")
+            lines.append(f"## {title}: 후보 {r['db_files']}개(판독 불가·무결성 검사 미수행 {r.get('unreadable', 0)}개), "
+                         f"무결성 이상 {r['broken']}건")
+            if r.get("rows_unconfirmed"):
+                lines[-1] += f", 최종 행 수 미확인 {r['rows_unconfirmed']}개"
+            survey_mod = _load("sqlite_survey")
             for rec in r["records"]:
                 if rec.get("tables"):
-                    lines.append(f"- {rec['file']}: 테이블 {len(rec['tables'])}개, "
-                                 f"총 {rec.get('total_rows', 0)}행")
+                    n_tables = sum(1 for t in rec["tables"] if t["type"] == "table")
+                    lines.append(f"- {rec['file']}: 테이블 {n_tables}개, {survey_mod.rows_text(rec)}"
+                                 f"{survey_mod.objects_text(rec)}")
+                for text in rec.get("limitations", []):
+                    lines.append(f"  - 제한: {text}")
         elif key == "videos":
             lines.append(f"## {title}: {r['video_files']}개 영상 지문 생성")
         elif key == "video_integrity":
@@ -374,6 +436,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("root", help="증거 디렉터리")
     ap.add_argument("--keywords", default=None, help="쉼표 구분 키워드")
     ap.add_argument("--stt", action="store_true", help="로컬 STT 전사까지 실행")
+    ap.add_argument("--keyword-encoding", default=None,
+                    help="운영자가 확인한 코덱(예: cp949, euc_jp). BOM·선언 없는 줄을 이 코덱으로 읽는다. "
+                         "지정하지 않으면 환경변수 LAZYFORENSIC_KEYWORD_ENCODING")
     ap.add_argument("-o", "--output", default=None, help="JSON 리포트 경로")
     ap.add_argument("--markdown", default=None, help="마크다운 리포트 경로")
     args = ap.parse_args(argv)
@@ -382,22 +447,37 @@ def main(argv: list[str] | None = None) -> int:
     if not root.is_dir():
         print(f"디렉터리를 찾을 수 없습니다: {root}", file=sys.stderr)
         return 2
+    mod = _load("evidence_manifest")
+    if any(target and mod.inside(root, Path(target)) for target in (args.output, args.markdown)):
+        print("출력 경로가 증거 폴더 안에 있습니다. 증거 폴더에는 아무것도 쓰지 않습니다 — "
+              "증거 폴더 밖을 지정하세요.", file=sys.stderr)
+        return 2
 
     keywords = [k.strip() for k in args.keywords.split(",")] if args.keywords else []
-    report = survey(root, keywords, args.stt)
+    try:
+        encoding, source = _load("keyword_report").resolve_encoding(args.keyword_encoding)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    report = survey(root, keywords, args.stt, keyword_encoding=encoding, keyword_encoding_source=source)
 
     failed = [k for k, v in report["steps"].items() if v["status"] != "ok"]
+    errors = report["scope"]["enumeration_errors"]
+    code = mod.PARTIAL_SCOPE_EXIT if errors else 0
+    report["processing_receipt"]["exit_code"] = code
     out = json.dumps(report, ensure_ascii=False, indent=2)
     if args.output:
         Path(args.output).write_text(out, encoding="utf-8")
     if args.markdown:
         Path(args.markdown).write_text(to_markdown(report), encoding="utf-8")
     if not args.output and not args.markdown:
-        print(out)
+        print_json(report, indent=2)
 
-    print(f"선조사 완료 — 단계 {len(report['steps'])}개 중 실패 {len(failed)}개"
+    print(f"선조사 단계 호출 완료 — 단계 {len(report['steps'])}개 중 실패 {len(failed)}개"
           + (f" ({', '.join(failed)})" if failed else ""), file=sys.stderr)
-    return 0
+    if errors:
+        print(mod.partial_scope_message(errors), file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":

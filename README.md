@@ -1,4 +1,4 @@
-# LazyForensic (v1.0.4)
+# LazyForensic
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Node 18+](https://img.shields.io/badge/Node-18%2B-brightgreen.svg?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -13,6 +13,38 @@
 > (**not a forensic acquisition or court-admissibility suite**). 판단과 획득은 별도 검증된
 > 도구/분석가의 몫이며, 이 플러그인은 "확인되지 않은 것은 `미확인`으로 비워 둔다"는
 > fail-closed 원칙으로 초안을 만든다. 한계 목록은 [`docs/GAPS.md`](docs/GAPS.md).
+
+---
+
+## 바로 쓰기: 증거 폴더 → 한국어 보고서 초안 (에이전트 없이)
+
+기관 양식이 있으면 `--template 양식.hwpx` 또는 `--template 양식.docx`로 제목과 절 순서를 유지한 초안을 만들 수 있다. [양식 사용법과 자리표시자 목록](docs/REPORT_TEMPLATES.md)
+
+설치 한 줄, 실행 한 줄. 자세한 안내는 [`docs/QUICKSTART.md`](docs/QUICKSTART.md). 설치 파일을 직접 확인하는 방법은 아래 [설치 파일 확인](#설치-파일-확인).
+
+```powershell
+# Windows (PowerShell)
+irm https://github.com/daeryundf2-prog/lazyforensic/releases/latest/download/install.ps1 | iex
+```
+
+```sh
+# macOS / Linux
+curl -fsSL https://github.com/daeryundf2-prog/lazyforensic/releases/latest/download/install.sh | sh
+```
+
+```text
+lazyforensic report <증거 폴더> [--case-info 사건정보.txt] [--hashes 해시목록.txt]
+```
+
+증거 폴더(EWF 이미지나 내보낸 파일)의 MD5·SHA-1·SHA-256 계산, 미디어 및 논리 파일의 저장 해시 대조, 참조 해시 대조,
+분석 전후 재해시, 선조사·타임라인을 거쳐 증거 폴더 옆의 `<폴더명>_분석결과`에 초안을 만든다. 이미 결과가 있는 폴더에는 덮어쓰지 않고 `_2`를 붙인 새 폴더에 쓴다.
+한글에서는 `보고서초안.hwpx`, Word에서는 `보고서초안.docx`를 열어 "미확인" 항목을 검토하고 편집본을 다른 이름으로 저장한다.
+두 형식 모두 기본으로 생성한다. `--no-hwpx`와 `--no-docx`로 각각 생략할 수 있다.
+같은 폴더에 Markdown·HTML 초안과 저장된 편집용 초안의 본문·표·해시 대조 결과(`초안검증.json`)가 있다.
+PDF 인쇄본은 만들지 않는다. Word·한글·LibreOffice로 PDF를 만들었다면 변환한 PC에 한글 글꼴이 있었는지
+`lazyforensic printcheck 인쇄본.pdf --docx 보고서초안.docx`로 확인한다(Poppler 필요). PDF에서 한글이 복사된다고
+화면·종이에 한글이 그려진 것은 아니다. 이 명령은 독립 렌더러로 그린 쪽에서 글자 자리마다 잉크를 확인한다.
+공개 표본(Digital Corpora `nps-2009-canon2`)으로 돌린 실제 결과: [`examples/nps-2009-canon2`](examples/nps-2009-canon2/).
 
 ---
 
@@ -46,7 +78,7 @@
 
 ```bash
 git clone https://github.com/daeryundf2-prog/lazyforensic && cd lazyforensic
-python -m pytest test/ -v   # 권장: 297개 테스트 (로컬 약 30~40초). pytest 없으면 python -m unittest discover -s test
+python -m pytest test/ -v   # 권장: 선택 의존성이 없으면 일부 skip (로컬 약 10~40초). pytest 없으면 python -m unittest discover -s test
 ```
 
 ### C. 다른 컴퓨터에서 한 방 세팅 (선택 의존성 포함)
@@ -63,6 +95,38 @@ export PATH="$PWD/bin:$PATH"              # 셸 설정에 추가하면 영구 �
 `bin/lazyforensic`은 `~/.lfenv/bin/python`을 자동으로 우선 사용하므로 별도 활성화가
 없다. 진단만 하려면 `sh bootstrap.sh --check`.
 
+### 설치 파일 확인
+
+릴리스마다 다음 자산이 붙는다(`.github/workflows/release-assets.yml`).
+
+| 자산 | 내용 |
+| :--- | :--- |
+| `lazyforensic-<태그>.zip` / `.tar.gz` | 그 태그의 프로그램 전체 (Windows / macOS·Linux) |
+| `install.ps1` / `install.sh` | 그 태그와 아카이브 SHA-256이 박힌 설치 스크립트. 그 릴리스만 설치한다 |
+| `SHA256SUMS` | 위 네 파일의 SHA-256 |
+
+설치 스크립트는 받은 아카이브의 SHA-256을 `SHA256SUMS`, 스크립트에 박힌 값, (Windows) GitHub가 계산한 자산 digest와 모두 대조한다.
+릴리스 조회는 요청한 태그와 같은 태그로 응답해야 한다. 다른 태그(예: 이전 판)를 돌려주면 자산을 받기 전에 멈춘다.
+하나라도 다르거나 릴리스 조회·인증서 확인에 실패하면 **아무것도 바꾸지 않고 멈춘다.** main 브랜치로 대신 설치하지 않는다.
+기존 설치는 새 사본이 완성된 뒤에만 교체한다. Pillow는 `requirements-install.txt`에 적은 버전과 해시로만 설치한다(`pip --require-hashes`).
+검증 자산이 없는 이전 릴리스(v1.6.2 이하)는 설치를 거부하므로 이 변경 뒤 발행한 릴리스를 쓴다.
+
+동료가 직접 확인하는 순서 (Windows, `v1.7.0`은 설치할 태그로 바꾼다):
+
+```powershell
+$base = "https://github.com/daeryundf2-prog/lazyforensic/releases/download/v1.7.0"
+Invoke-WebRequest "$base/install.ps1" -OutFile install.ps1
+Invoke-WebRequest "$base/SHA256SUMS" -OutFile SHA256SUMS
+(Get-FileHash install.ps1 -Algorithm SHA256).Hash.ToLower()   # SHA256SUMS의 install.ps1 줄, 릴리스 페이지의 sha256과 같아야 한다
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+설치가 끝나면 `%LOCALAPPDATA%\LazyForensic\install-receipt.json`(macOS·Linux는 `~/.lazyforensic/install-receipt.json`)에
+설치한 태그(`source.tag`), 아카이브 이름과 SHA-256(`source.sha256`), 대조한 근거(`source.verified_against`), Python·Pillow 버전이 남는다.
+같은 릴리스를 설치한 PC끼리는 `source.sha256`이 같다. 다른 경로(센터 공지 등)로 받은 아카이브 해시를 추가로 고정하려면 설치 전에
+`$env:LAZYFORENSIC_SHA256 = '<해시>'`를 지정한다. 릴리스에 붙은 설치 스크립트는 자기 태그만 설치한다. 다른 판은 그 릴리스의 설치 스크립트를 쓰거나,
+`LAZYFORENSIC_REF`와 그 아카이브의 `LAZYFORENSIC_SHA256`을 함께 지정해야 설치한다. 압축을 푼 폴더에서 설치(`LAZYFORENSIC_SOURCE`)하면 영수증에 `kind: local`로 남고 해시 대조는 하지 않는다.
+
 ## 법령 조회 (선택 — 한국법 MCP)
 
 법령·판례 인용 검증용 MCP 서버가 번들되어 있다. **키가 없으면 서버가 조용히 비활성**되고
@@ -71,7 +135,7 @@ export PATH="$PWD/bin:$PATH"              # 셸 설정에 추가하면 영구 �
 1. 국가법령정보센터(law.go.kr) 오픈API에서 **서비스 인증키**를 발급받는다.
 2. 빌드 (최초 1회 — `node_modules` **약 680MB** 생성, 네트워크에 따라 수 분):
    ```bash
-   node scripts/setup_korean_law.mjs   # npm install --ignore-scripts + build + 검증
+   node scripts/setup_korean_law.mjs   # 고정 커밋 확인 + npm ci --ignore-scripts + build + 빌드 입력 기록
    ```
 3. 키 설정:
    ```bash
@@ -88,6 +152,9 @@ export PATH="$PWD/bin:$PATH"              # 셸 설정에 추가하면 영구 �
 > 상태 확인: `node scripts/setup_korean_law.mjs --check` — 빌드/키 유무를 출력한다.
 > 미빌드 상태에서는 법령 조회를 시도하지 않고 exit 78로 종료한다(fail-closed).
 > 경량 배포 시 `node_modules`는 제외된다(`.gitattributes` export-ignore).
+> 재현성: 고정 커밋(`KOREAN_LAW_MCP_REF`, 기본 40자리 커밋)으로 받고 커밋된 `package-lock.json`대로 `npm ci`로 설치한다.
+> 이미 있는 `korean-law-mcp/`는 커밋이 고정값과 같고 추적 파일(잠금 파일 포함)이 바뀌지 않았을 때만 다시 빌드하며, 다르면 차이를 보여 주고 멈춘다.
+> 빌드에 쓴 커밋·잠금 파일 SHA-256·Node·npm 버전은 `korean-law-mcp/.lazyforensic-build.json`에 남고 `--check`가 출력한다.
 
 ## 5분 워크플로 (실측 예시)
 
@@ -144,7 +211,9 @@ python scripts/korean_morph_forensic.py --evidence case/audit.json --report case
 | 서증 목록표 초안 | ✅ | `python scripts/court_evidence_sheet.py <manifest.json> --party 갑` — 관행 양식 **초안**(제출 전 검토 필수), 입증취지는 `--purpose` 지정분만 기재 |
 | lazyothers 증거 JSON보내기 | ✅ | `python scripts/evidence_export.py <manifest.json> -o evidence.json` — lazyothers `generate_evidence_doc.py`/`bind_court_pdf.py`가 그대로 소비하는 형식 (scan→서증→표찰·병합 파이프라인) |
 | DLP 로그 체크리스트 정리 | ✅ | `python scripts/dlp_log_table.py <로그.csv>` — 확보된 로그의 시간순·4축 재배열. **탐지 아님** — 없는 로그는 만들지 않음 |
-| CLI 래퍼 | ✅ | `bin/lazyforensic scan\|stt\|pii\|manifest\|timeline\|sheet\|export\|dlp ...` — `bin/`을 PATH에 추가. Windows는 `bin/lazyforensic.cmd`(또는 `.ps1`)로 동일 서브커맨드 |
+| 보고서 초안 + 무결성 검증 (에이전트 불필요) | ✅ | `lazyforensic report <폴더> [--case-info …] [--hashes …]` — [`docs/QUICKSTART.md`](docs/QUICKSTART.md). 사람 판단이 필요한 칸은 "미확인" |
+| EWF 판독·저장 해시 대조 | ✅ | `lazyforensic ewf <첫 세그먼트>` — E01·Ex01 미디어 검증, L01·Lx01 논리 항목 목록·추출·파일별 검증. 기존 명령 `e01`도 지원 |
+| CLI 래퍼 | ✅ | `bin/lazyforensic report\|ewf\|e01\|scan\|stt\|pii\|manifest\|timeline\|sheet\|export\|dlp ...` — `bin/`을 PATH에 추가(설치 스크립트가 자동 처리). Windows는 `bin/lazyforensic.cmd`(또는 `.ps1`)로 동일 서브커맨드 |
 | 유사 이미지 검색 (pHash/aHash/dHash+색 히스토그램) | ✅ | `python scripts/image_similarity.py <폴더> [--query 사진]` — Pillow 필요, 리사이즈·재압축본도 해밍 거리로 탐지 |
 | 영상 지문 매칭 (프레임 해시 유사도) | ✅ | `python scripts/video_fingerprint.py A.mp4 --scan 폴더/` — ffmpeg 필요, 재인코딩·해상도 차이 영상도 유사도로 판정 |
 | 개인정보 탐지·마스킹 (외부 전송 전 프리플라이트) | ✅ | `python scripts/pii_mask.py <파일|폴더> [--mask]` — 주민번호/전화/카드/계좌/이메일 정규식 탐지 |
@@ -153,13 +222,14 @@ python scripts/korean_morph_forensic.py --evidence case/audit.json --report case
 | HWPX 텍스트 추출 | ✅ | `python scripts/extract_hwpx.py <파일|폴더>` — stdlib 전용, 바이너리 .hwp는 외부 도구 영역 |
 | 신구대비 텍스트 비교 | ✅ | `python scripts/doc_diff.py old.txt new.txt --markdown` — 현행/신안/비고 표 |
 | 오디오 발화 구간 선조사 | ✅ | `python scripts/audio_survey.py <파일|폴더>` — WAV stdlib 직독, 그 외는 ffmpeg 경유. STT 전 스크리닝용 |
+| 영상 장면 컷(샷 목록) 선조사 | ✅ | `python scripts/scene_cuts.py <영상> [--out shots.json]` — PySceneDetect 선택 의존성(없으면 설치 안내 후 exit 3), 기본 adaptive 검출기. 컷 지점은 후보이지 편집·조작 판정이 아님 |
 | 이미지 EXIF 감사 | ✅ | `python scripts/exif_audit.py <파일|폴더>` — Pillow 필요, 촬영일시·기기·GPS·편집흔적 표면 조사 |
 | 증거형 키워드 검색 리포트 | ✅ | `python scripts/keyword_report.py <폴더> "키워드"` — file:line:원문+SHA-256, 부재도 '전수 검색 미검출'로 기록 |
 | 파일 위장 감사 (매직바이트 vs 확장자) | ✅ | `python scripts/signature_check.py <폴더>` — 'jpg인 척하는 exe' 등 스크리닝, 불일치 시 exit 1 |
 | 중복 파일 탐지 | ✅ | `python scripts/dedup_files.py <폴더>` — SHA-256 정확 중복 + Pillow 있으면 유사 이미지 그룹 |
 | 아카이브 내부 감사 (추출 없이) | ✅ | `python scripts/archive_survey.py <파일|폴더>` — zip/tar 멤버 해시·이중확장자·압축폭탄·중첩 아카이브 |
 | PDF 구조 감사 | ✅ | `python scripts/pdf_audit.py <파일|폴더>` — 암호화·JavaScript·임베딩 첨부·메타데이터 표면 조사 |
-| SQLite 증거 DB 조사 | ✅ | `python scripts/sqlite_survey.py <파일|폴더>` — immutable 읽기전용, 테이블/행 수/무결성. `--sample 테이블 N`으로 표본 확인 |
+| SQLite 증거 DB 조사 | ✅ | `python scripts/sqlite_survey.py <파일|폴더>` — 원본은 immutable 읽기전용, `-wal`/`-journal`이 있으면 작업 사본에서 커밋 상태를 읽음. 테이블 행 수(뷰 조회 행은 별도)/무결성. `--sample 테이블 N`으로 표본 확인 |
 | 영상 손상·잘림 감지 | 🟡 BYO | `python scripts/video_integrity.py <파일|폴더>` — ffmpeg/ffprobe 필요, 디코드 오류·moov 위치·duration 불일치 |
 | 증거 통합 선조사 (위 도구 전부 한 번에) | ✅ | `python scripts/case_survey.py <폴더> [--keywords ...] [--stt] -o survey.json --markdown survey.md` — 단계별 실패도 '실패'로 기록 |
 | 다른 컴퓨터 환경 복제 | ✅ | `python scripts/setup_forensic_env.py --check` / 실행 시 venv+선택 의존성 설치 (Windows는 `scripts/setup_forensic_env.ps1`) |
@@ -203,7 +273,7 @@ python scripts/korean_morph_forensic.py --evidence case/audit.json --report case
 python -m pytest test/ -v
 ```
 
-`.github/workflows/ci.yml`: Ubuntu/Windows 유닛 테스트 + 훅 가드 단언, korean-law-mcp 빌드+vitest.
+`.github/workflows/ci.yml`: Ubuntu/Windows/macOS 유닛 테스트 + 설치 스크립트·`lazyforensic report` 스모크 + 훅 가드 단언, korean-law-mcp 빌드+vitest.
 
 ## Lazy 생태계 (레포 경계)
 
