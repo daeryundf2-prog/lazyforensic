@@ -1,9 +1,12 @@
-# lazyforensic.ps1 — bin/lazyforensic의 Windows 네이티브 판 (PowerShell)
+﻿# lazyforensic.ps1 — bin/lazyforensic의 Windows 네이티브 판 (PowerShell)
 # 사용: PATH에 이 bin\ 디렉터리를 추가하면 cmd/PowerShell 어디서든:
 #   lazyforensic scan <폴더>        (cmd shim: lazyforensic.cmd 경유)
 #   powershell -File bin\lazyforensic.ps1 scan <폴더>
+# 인코딩: UTF-8 BOM 필수 — Windows PowerShell 5.1은 BOM 없는 UTF-8을 ANSI(cp949)로 읽어 한글이 깨진다.
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
+# 출력이 파이프·파일로 갈 때 ANSI 코드페이지에 없는 문자(예: cp1252의 한글)로 죽지 않게 한다. 인코딩은 그대로 두고 오류 처리만 바꾼다.
+if (-not $env:PYTHONIOENCODING) { $env:PYTHONIOENCODING = ":replace" }
 
 # 우선순위: $LF_PYTHON > setup_forensic_env.ps1이 만든 %USERPROFILE%\.lfenv > python > py
 if ($env:LF_PYTHON) {
@@ -23,6 +26,10 @@ function Usage {
     Write-Host @"
 lazyforensic - 증거 선조사 CLI 래퍼 (로컬 전용, Windows)
 
+  lazyforensic report <증거폴더> [-o 출력폴더] [--case-info 사건정보.txt] [--hashes 해시목록 ...] [--template 양식.docx|양식.hwpx]
+                                     한국어 보고서 초안 + 무결성 검증 (주 명령)
+  lazyforensic report --case-template 사건정보.txt   사건 정보 빈 양식 만들기
+  lazyforensic ewf <이미지> [--json]  EWF 획득 정보·논리 파일·해시 검증 (별칭 e01)
   lazyforensic scan <폴더> [--keywords ...] [--stt] [-o out.json] [--markdown out.md]
   lazyforensic stt <오디오|폴더> [--keywords ...] [--verbatim]
   lazyforensic pii <파일|폴더> [--mask]
@@ -34,6 +41,8 @@ lazyforensic - 증거 선조사 CLI 래퍼 (로컬 전용, Windows)
   lazyforensic kw <폴더> "키워드"     증거형 키워드 리포트
   lazyforensic archive <파일|폴더>    zip/tar 내부 감사
   lazyforensic pdf <파일|폴더>        PDF 구조 감사
+  lazyforensic printcheck <인쇄본.pdf> --docx 보고서초안.docx [--expect 문자열]
+                                     인쇄본 PDF에 한글이 실제로 그려졌는지 확인 (Poppler)
   lazyforensic db <파일|폴더>         SQLite 표면 조사 (읽기전용)
   lazyforensic vcheck <파일|폴더>     영상 손상 감지 (ffmpeg)
   lazyforensic vfp <영상> [--compare B]  영상 지문 (ffmpeg)
@@ -53,6 +62,9 @@ $cmd = $args[0]
 $rest = @($args | Select-Object -Skip 1)
 
 switch ($cmd) {
+    "report"   { $script = "report_draft.py" }
+    "ewf"      { $script = "ewf_image.py" }
+    "e01"      { $script = "ewf_image.py" }
     "scan"     { $script = "case_survey.py" }
     "stt"      { $script = "local_stt.py" }
     "pii"      { $script = "pii_mask.py" }
@@ -64,6 +76,7 @@ switch ($cmd) {
     "kw"       { $script = "keyword_report.py" }
     "archive"  { $script = "archive_survey.py" }
     "pdf"      { $script = "pdf_audit.py" }
+    "printcheck" { $script = "print_check.py" }
     "db"       { $script = "sqlite_survey.py" }
     "vcheck"   { $script = "video_integrity.py" }
     "vfp"      { $script = "video_fingerprint.py" }
