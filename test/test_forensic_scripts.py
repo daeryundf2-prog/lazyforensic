@@ -431,6 +431,7 @@ class ForensicVideoTests(unittest.TestCase):
         # an error row yields no transcript instead of a silent empty success
         self.assertEqual(video_whisper._parse_batch_jsonl('{"file":"a.wav","text":"","error":"unsupported language"}'), [])
 
+    @unittest.skipIf(sys.platform == "win32", "fake ffmpeg/transcribe-cli are /bin/sh scripts; Windows cannot exec them")
     def test_local_stt_runs_without_upload_and_cleans_audio(self):
         import os, stat, tempfile
         with tempfile.TemporaryDirectory() as tmp:
