@@ -7,8 +7,10 @@ CLI 오케스트레이션은 verify_report.py 가 유지한다.
 """
 from __future__ import annotations
 
+import difflib
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -21,6 +23,7 @@ try:
         ISO_DATE_RE,
         ISO_DT_RE,
         KOR_DT_RE,
+        KST,
         NEGATION_RE,
     )
 except ImportError:  # scripts/ 가 sys.path 에 직접 있는 경우
@@ -33,6 +36,7 @@ except ImportError:  # scripts/ 가 sys.path 에 직접 있는 경우
         ISO_DATE_RE,
         ISO_DT_RE,
         KOR_DT_RE,
+        KST,
         NEGATION_RE,
     )
 
@@ -73,11 +77,11 @@ def extract_hashes(text: str) -> list[str]:
     32hex 해시를 하나로 합쳐 환영 해시를 만들 수 있지만, 그 결과는 '근거 없는
     해시' 판정(실패폐쇄 방향)으로 귀결되므로 안전한 쪽의 오류다.
     """
-    found = re.findall(r"\b[a-fA-F0-9]{64}\b", text)
+    found = re.findall(r"\b[a-fA-F0-9]{64}\b(?!\.\w)", text)
     have = {h.lower() for h in found}
     for line in text.splitlines():
         if re.search(r"\bMD5\b|\bSHA-?1\b|md5_legacy", line, re.IGNORECASE):
-            for pat in (r"\b[a-fA-F0-9]{40}\b", r"\b[a-fA-F0-9]{32}\b"):
+            for pat in (r"\b[a-fA-F0-9]{40}\b(?!\.\w)", r"\b[a-fA-F0-9]{32}\b(?!\.\w)"):
                 for h in re.findall(pat, line):
                     if h.lower() not in have:
                         found.append(h)
@@ -85,7 +89,7 @@ def extract_hashes(text: str) -> list[str]:
     # 분할 해시: 개행/공백이 hex 문자 사이에 낀 경우만 결합해 다시 찾는다.
     compact = re.sub(r"(?<=[a-fA-F0-9])[ \t]*\r?\n[ \t]*(?=[a-fA-F0-9])", "", text)
     if compact != text:
-        for h in re.findall(r"\b[a-fA-F0-9]{64}\b", compact):
+        for h in re.findall(r"\b[a-fA-F0-9]{64}\b(?!\.\w)", compact):
             if h.lower() not in have and h not in text:
                 found.append(h)
                 have.add(h.lower())
@@ -107,9 +111,23 @@ def _h12_to_24(ampm: str | None, hour: int | None) -> int | None:
 def extract_timestamps(text: str) -> list[str]:
     """정규형 집합: 'YYYY-MM-DD HH:MM(:SS)' 와 'YYYY-MM-DD'."""
     out: set[str] = set()
+    zoned_starts = set()
     for m in ISO_DT_RE.finditer(text):
-        y, mo, d, h, mi, s = m.groups()
-        out.add(f"{int(y):04d}-{int(mo):02d}-{int(d):02d} {int(h):02d}:{mi}:{int(s) if s else 0:02d}")
+        y, mo, d, h, mi, sec, fraction, zone = m.groups()
+        stamp = f"{y}-{int(mo):02d}-{int(d):02d} {int(h):02d}:{mi}:{sec or '00'}"
+        if zone:
+            zoned_starts.add(m.start())
+            offset = {"Z": "+00:00", " UTC": "+00:00", " KST": "+09:00"}.get(zone, zone)
+            if ":" not in offset:
+                offset = offset[:3] + ":" + offset[3:]
+            try:
+                dt = datetime.fromisoformat(stamp + offset).astimezone(KST)
+            except (ValueError, OverflowError):
+                # Preserve invalid input for the verifier's calendar/clock check.
+                out.add(stamp + offset)
+                continue
+            stamp = dt.replace(tzinfo=None).isoformat(sep=" ")
+        out.add(stamp + (fraction or "").rstrip("0").rstrip("."))
     for m in KOR_DT_RE.finditer(text):
         date = f"{int(m.group('y')):04d}-{int(m.group('mo')):02d}-{int(m.group('d')):02d}"
         if m.group("hkor"):
@@ -122,11 +140,13 @@ def extract_timestamps(text: str) -> list[str]:
             out.add(date)
             continue
         hour = _h12_to_24(m.group("ampm"), hour)
-        out.add(f"{date} {hour:02d}:{minute:02d}:{0:02d}")
+        out.add(f"{date} {hour:02d}:{minute:02d}:{m.group('seiso') or '00'}")
     for m in DOT_DATE_RE.finditer(text):
         y, mo, d = m.groups()
         out.add(f"{int(y):04d}-{int(mo):02d}-{int(d):02d}")
     for m in ISO_DATE_RE.finditer(text):
+        if m.start() in zoned_starts:
+            continue
         y, mo, d = m.groups()
         out.add(f"{int(y):04d}-{int(mo):02d}-{int(d):02d}")
     return sorted(out)
@@ -140,13 +160,12 @@ def read_text_smart(path: Path, max_bytes: int = 8 * 1024 * 1024) -> tuple[str, 
     대용량 파일은 앞 max_bytes까지만 읽고 lossy=True로 표시한다 (Lazy Read:
     전체 로딩 OOM 방지, 잘림은 호출자가 경고한다).
     """
-    size = path.stat().st_size if path.exists() else 0
-    truncated = size > max_bytes
-    with open(path, "rb") as f:
-        raw = f.read(max_bytes + 1 if truncated else max_bytes)
-    if truncated:
-        raw = raw[:max_bytes]
-    for enc in ("utf-8-sig", "utf-16", "cp949"):
+    with path.open("rb") as f:
+        raw = f.read(max_bytes + 1)
+    truncated = len(raw) > max_bytes
+    raw = raw[:max_bytes]
+    encodings = ("utf-16",) if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8-sig", "cp949")
+    for enc in encodings:
         try:
             return raw.decode(enc), enc + ("(truncated)" if truncated else ""), truncated
         except (UnicodeDecodeError, UnicodeError):
@@ -156,33 +175,42 @@ def read_text_smart(path: Path, max_bytes: int = 8 * 1024 * 1024) -> tuple[str, 
 
 def load_evidence_hashes(evidence_paths: list[str]) -> set[str]:
     hashes: set[str] = set()
+
+    def collect(value, field=""):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                collect(item, key.lower().replace("-", ""))
+        elif isinstance(value, list):
+            for item in value:
+                collect(item, field)
+        elif isinstance(value, str) and HASH_VALUE_RE.fullmatch(value):
+            algorithm = {32: "md5", 40: "sha1", 64: "sha256"}[len(value)]
+            if algorithm in field.split("_") or field in ("hash", "digest", "prev_hash", "entry_hash"):
+                hashes.add(value.lower())
+
     for p in evidence_paths:
-        path = Path(p)
-        if not path.exists():
-            continue
         try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
+            text = Path(p).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
             continue
-        hashes.update(h.lower() for h in extract_hashes(text))
-        # json / jsonl 구조 필드 (sha256, md5, sha1)
-        objs: list = []
         try:
             data = json.loads(text)
-            objs.append(data)
-        except Exception:
-            for line in text.splitlines():
+        except ValueError:
+            data = None
+        if isinstance(data, (dict, list)):
+            collect(data)
+            continue
+        if not text.lstrip().startswith(("{", "[")):
+            hashes.update(h.lower() for h in extract_hashes(text))
+            continue
+        for line in text.splitlines():
+            if line.lstrip().startswith(("{", "[")):
                 try:
-                    objs.append(json.loads(line))
-                except Exception:
+                    collect(json.loads(line))
+                except ValueError:
                     pass
-        for obj in objs:
-            items = obj if isinstance(obj, list) else [obj]
-            for item in items:
-                if isinstance(item, dict):
-                    for key, val in item.items():
-                        if isinstance(val, str) and HASH_VALUE_RE.match(val):
-                            hashes.add(val.lower())
+            else:
+                hashes.update(h.lower() for h in extract_hashes(line))
     return hashes
 
 
@@ -203,7 +231,7 @@ def load_evidence_hash_file_pairs(evidence_paths: list[str]) -> dict[str, list[s
 
     def _add(h: str, fname: str):
         h = h.strip().lower()
-        fname = _normalize_file_token(fname)
+        fname = fname.strip().replace("\\", "/")
         if not HASH_VALUE_RE.match(h) or not fname:
             return
         pairs.setdefault(h, [])
@@ -254,7 +282,7 @@ def load_evidence_hash_file_pairs(evidence_paths: list[str]) -> dict[str, list[s
         if not path.exists():
             continue
         try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
+            text = path.read_text(encoding="utf-8-sig")
         except Exception:
             continue
         try:
@@ -278,7 +306,7 @@ def load_evidence_hash_file_pairs(evidence_paths: list[str]) -> dict[str, list[s
     return pairs
 
 
-def check_hash_file_binding(report_text: str, evidence_pairs: dict[str, list[str]]) -> list[str]:
+def check_hash_file_binding(report_text: str, evidence_pairs: dict[str, list[str]], *, display_name=None) -> list[str]:
     """해시-파일명 인접성 검증 (Proximity Binding).
 
     보고서에서 해시가 나온 줄의 ±2줄 윈도우에 적힌 파일명이, evidence의 해당
@@ -297,20 +325,6 @@ def check_hash_file_binding(report_text: str, evidence_pairs: dict[str, list[str
     if not evidence_pairs:
         return violations
     lines = report_text.splitlines()
-    # <evidence> 태그 안의 해시는 태그 귀속으로 이미 그라운딩되므로
-    # 미결합 스키마 경고에서 제외한다 (태그 밖 서술만 검사).
-    tag_spans: list[tuple[int, int]] = [
-        (m.start(), m.end()) for m in EVIDENCE_TAG_RE.finditer(report_text)
-    ]
-    line_offsets: list[int] = []
-    _off = 0
-    for ln in lines:
-        line_offsets.append(_off)
-        _off += len(ln) + 1
-
-    def _in_evidence_tag(abs_pos: int) -> bool:
-        return any(s <= abs_pos < e for s, e in tag_spans)
-
     # 태그 귀속 해시 집합: 본문에 <evidence>H</evidence>로 한 번이라도
     # 인용된 해시는 파일명 동행 없이도 그라운딩된 것으로 본다 (재언급 오탐 방지).
     tagged_hashes: set[str] = set()
@@ -324,19 +338,38 @@ def check_hash_file_binding(report_text: str, evidence_pairs: dict[str, list[str
         r"([^\s|]+\.[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]{0,7})(?:의|은|는|이|가|을|를|도|에|에서|와|과|로|으로|랑|이랑)?(?=[\s,.:;)\]|가-힣]|$)"
     )
     for li, line in enumerate(lines):
-        for m in re.finditer(r"\b([a-fA-F0-9]{64})\b", line):
-            h = m.group(1).lower()
+        row_hashes = extract_hashes(line) if "|" in line else re.findall(r"\b[a-fA-F0-9]{64}\b", line)
+        for value in row_hashes:
+            h = value.lower()
             owners = evidence_pairs.get(h)
             if not owners:
                 continue  # 미등록 해시는 기존 '근거 없는 해시' 검사가 처리
-            abs_pos = line_offsets[li] + m.start()
-            in_tag = _in_evidence_tag(abs_pos)
             # 해시와 파일명이 인접(같은 줄 또는 ±2줄)한 파일명 수집
             window_files: set[str] = set()
             for wli in range(max(0, li - 2), min(len(lines), li + 3)):
                 for fm in file_token_re.finditer(lines[wli]):
                     window_files.add(_normalize_file_token(fm.group(1)))
+            # 생성기가 쓰는 불일치 상세 행은 알고리즘 앞까지가 파일 경로다.
+            detail = re.match(r"^- (.+) (?:MD5|SHA-1|SHA-256) 실제 [a-fA-F0-9]+ / 참조 [a-fA-F0-9]+$", line)
+            if detail:
+                window_files.add(_normalize_file_token(detail[1]))
             owners_norm = [_normalize_file_token(o) for o in owners]
+            # 표에서 공백이 있는 파일명은 토큰으로 나누지 않고 셀 전체로 확인한다.
+            if "|" in line:
+                raw_cells = [c.strip().replace(r"\|", "|") for c in re.split(r"(?<!\\)\|", line)]
+                # A quoted report label must equal the encoded full evidence path.
+                if display_name and any(display_name(owner) in raw_cells for owner in owners):
+                    continue
+                cells = [c.replace("\\", "/") for c in raw_cells]
+                matching = [c for c in cells if _normalize_file_token(c) in owners_norm]
+                if matching:
+                    if any("/" not in c or "/" not in owner or c == owner
+                           or c.endswith("/" + owner) or owner.endswith("/" + c)
+                           for c in matching for owner in owners
+                           if _normalize_file_token(c) == _normalize_file_token(owner)):
+                        continue
+                    violations.append(f"해시-파일 결합 불일치(표 행): {matching} / 근거 경로 {owners}")
+                    continue
             if not window_files:
                 if h in tagged_hashes:
                     continue  # 태그 귀속 해시는 파일명 동행 불필요
@@ -372,6 +405,245 @@ def check_hash_file_binding(report_text: str, evidence_pairs: dict[str, list[str
                     f"{owners[:2]} 임 — 정상 해시를 다른 파일 서술에 재사용했는지 확인하십시오"
                 )
     return violations
+
+
+def _evidence_documents(evidence_paths) -> list:
+    """--evidence 파일의 내용: JSON 문서(파일 전체 또는 JSONL 한 줄)는 객체로, 그 밖의 비어 있지 않은 줄은 문자열로."""
+    docs: list = []
+    for p in evidence_paths:
+        try:
+            text = Path(p).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            continue
+        try:
+            docs.append(json.loads(text))
+            continue
+        except ValueError:
+            pass
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith(("{", "[")):
+                try:
+                    docs.append(json.loads(line))
+                    continue
+                except ValueError:
+                    pass
+            if line:
+                docs.append(line)
+    return docs
+
+
+PLACEHOLDER_RE = re.compile(r"\{\{[^{}\r\n\t]*\}\}")
+
+
+def unmeasured_placeholders(text: str, evidence_paths, *, display_name=None) -> list[str]:
+    """본문에 남은 중괄호 토큰 중 근거 파일의 측정값(JSON 문자열 값) 안에 있지 않은 것.
+
+    `{{year}}.txt` 같은 실제 파일명은 근거 파일에 그 값이 있으므로 면제된다. 같은 본문의 Markdown이
+    있다는 사실은 면제 근거가 아니다 — 그 Markdown도 같은 초안이다."""
+    values: set[str] = set()
+
+    def collect(node):
+        if isinstance(node, dict):
+            for item in node.values():
+                collect(item)
+        elif isinstance(node, list):
+            for item in node:
+                collect(item)
+        elif isinstance(node, str) and ("{{" in node or "}}" in node):
+            values.add(node)
+
+    for doc in _evidence_documents(evidence_paths):
+        if not isinstance(doc, str):
+            collect(doc)
+    forms = set()
+    for value in values:
+        for form in (value, value.replace("\\", "/").rsplit("/", 1)[-1]):
+            forms.update((form, form.replace("|", r"\|")))
+            if display_name is not None:
+                forms.add(display_name(form))
+    covered = [False] * len(text)
+    for form in forms:
+        start = text.find(form)
+        while form and start != -1:
+            covered[start:start + len(form)] = [True] * len(form)
+            start = text.find(form, start + 1)
+    left = "".join(" " if hit else ch for ch, hit in zip(text, covered))
+    if "{{" not in left and "}}" not in left:
+        return []
+    return sorted(set(PLACEHOLDER_RE.findall(left))) or [t for t in ("{{", "}}") if t in left]
+
+
+CLAIM_ID_RE = re.compile(r"[A-Za-z0-9]+(?:[._:/-][A-Za-z0-9]+)*")
+CLAIM_SPLIT_RE = re.compile(r"(?<=[.!?。])\s+")
+# 표시용 크기(743 B, 21.8 KB, 1,024 바이트)는 단위 글자가 식별자처럼 보이므로 주장 용어에서 뺀다.
+SIZE_RE = re.compile(r"\b\d[\d,]*(?:\.\d+)?\s*(?:[KMGT]i?B|B|bytes?|바이트)(?![A-Za-z0-9])", re.IGNORECASE)
+# 부정·비교 관계는 용어의 위치로 참·거짓을 가릴 수 없다. 예: 두 상자 중 청색이 A에만 있으면 '청색 표시는 상자 B에
+# 있지 않다'는 참이지만 청색(A 레코드)과 B(다른 레코드)를 엇갈려 쓴 모양이다. 반대로 '청색 표시는 상자 A에 있지
+# 않다'는 거짓인데 용어는 한 레코드에 있다. 이런 문장은 PASS/FAIL 대신 사람 검토로 넘긴다.
+CLAIM_NEGATION_RE = re.compile(r"않|없[다었는음고이으어기지]|아니|아닌|아님|미검출|미발견|부재|"
+                               r"(?<![가-힣])못(?=\s|[하했한함])|(?<![a-z])(?:not|never|none|without)(?![a-z])")
+CLAIM_COMPARISON_RE = re.compile(r"\S보다(?:\s|$)|(?<![가-힣])(?:더|덜)\s|\d\S*\s*(?:이상|이하|초과|미만)|"
+                                 r"(?:와|과|랑)\s*(?:같|다르|다른|동일|일치|차이)|서로\s*(?:같|다르|다른)|"
+                                 r"이전|이후|먼저|나중|앞서|뒤에")
+
+
+def _evidence_records(doc) -> list:
+    """근거 문서를 측정 레코드로 나눈다.
+
+    JSON 객체는 ("slots", [(키 경로, 값)…]) 레코드 하나다. 스칼라 목록은 같은 키 경로의 값들이고, 바깥 객체의
+    값을 같은 키 경로로 물려받는다. 문장(공백이 든 문자열)은 ("words", 문장) 레코드다 — 문장 레코드끼리는
+    단어를 정렬해 대응 위치를 맞춘다. JSON이 아닌 근거 줄은 호출자가 문장 레코드로 만든다."""
+    out: list = []
+
+    def scalar(value):
+        return isinstance(value, (str, int, float)) and not isinstance(value, bool)
+
+    def sentence(value):
+        return isinstance(value, str) and re.search(r"\s", value.strip()) is not None
+
+    def walk(node, path, context):
+        if isinstance(node, dict):
+            own, nested = [], []
+            for key, value in node.items():
+                slot = f"{path}.{key}" if path else str(key)
+                if scalar(value):
+                    own.append((slot, str(value)))
+                elif isinstance(value, list) and value and all(scalar(v) and not sentence(v) for v in value):
+                    own += [(slot, str(v)) for v in value]
+                elif isinstance(value, (dict, list)):
+                    nested.append((slot, value))
+            if own:
+                out.append(("slots", context + own))
+            for slot, value in nested:
+                walk(value, slot, context + own)
+        elif isinstance(node, list):
+            loose = [(path, str(v)) for v in node if scalar(v) and not sentence(v)]
+            if loose:
+                out.append(("slots", context + loose))
+            for value in node:
+                if sentence(value):
+                    out.append(("words", value))
+                elif isinstance(value, (dict, list)):
+                    walk(value, path, context)
+        elif sentence(node):
+            out.append(("words", node))
+        elif scalar(node):
+            out.append(("slots", context + [(path, str(node))]))
+
+    walk(doc, "", [])
+    return out
+
+
+def check_claim_binding(report_text: str, evidence_paths, extract_terms, procedural=()) -> dict:
+    """한 측정 레코드의 대상에 다른 레코드의 값을 붙인 주장을 찾는다.
+
+    인용 태그(<evidence>)가 원문 그대로여도 결론이 두 레코드의 값을 엇갈려 쓰면 그 주장은 'unbound'다.
+    예: '청색 표시는 상자 A에 있다'·'백색 표시는 상자 B에 있다'에서 '청색 표시는 상자 B에 있다'는 첫 레코드의
+    대상(청색)과 둘째 레코드의 값(B)을 같은 문장에 썼고, 첫 레코드에는 그 자리에 다른 값(A)이 있다.
+    대응 위치는 JSON 객체에서는 같은 키 경로, 문장 레코드끼리는 단어 정렬로 정한다. 여러 대상을 나열한 문장
+    (같은 위치의 값들)은 엇갈림이 아니다. 근거에 있는 식별 용어가 둘 이상인 문장만 판정하고, 과반 레코드에
+    나오는 용어·한두 자리 정수(순번)·표시용 크기(743 B)는 쓰지 않는다. 헤딩·굵은 소제목 줄과 '미확인'·'미측정'
+    문장은 판정하지 않는다. 이 검사는 용어의 위치만 본다 — 문장의 의미나 결론의 타당성을 판정하지 않는다.
+
+    부정('있지 않다'·'없다')이나 비교('보다'·'이후'·'와 같다')가 있는 문장은 위치가 맞아도 거짓일 수 있고
+    엇갈려도 참일 수 있다. 이런 문장은 'review'(사람 검토)로 두고 relation에 부정·비교를 적는다. 위치 대조
+    결과는 position('same-record' 또는 'crossed'와 crossed 용어)으로 함께 남긴다."""
+    proc = {p.casefold() for p in procedural}
+    cache: dict[str, frozenset] = {}  # 같은 값(분류명·도구명 등)이 레코드마다 반복된다
+
+    def terms(text):
+        if text not in cache:
+            found = {t.casefold() for t in extract_terms(text)}
+            found |= {m.group(0).casefold() for m in CLAIM_ID_RE.finditer(text)}
+            cache[text] = frozenset(t for t in found - proc if not (t.isdigit() and len(t) <= 2))
+        return cache[text]
+
+    records = []  # (슬롯 → 값 용어) 또는 단어별 용어 목록, 그리고 전체 용어
+    for doc in _evidence_documents(evidence_paths):
+        for kind, value in ([("words", doc)] if isinstance(doc, str) else _evidence_records(doc)):
+            if kind == "words":
+                words = [frozenset(terms(w)) for w in value.split()]
+                records.append((None, words, set().union(*words)))
+            else:
+                slots: dict[str, set] = {}
+                for slot, text in value:
+                    slots.setdefault(slot, set()).update(terms(text))
+                records.append((slots, None, set().union(*slots.values())))
+    postings: dict[str, set[int]] = {}
+    for index, record in enumerate(records):
+        for term in record[2]:
+            postings.setdefault(term, set()).add(index)
+    # 레코드의 과반에 나오는 용어는 어느 대상인지 가르지 못한다.
+    limit = len(records) / 2
+    distinct = {t for t, ids in postings.items() if len(records) < 2 or len(ids) <= limit}
+
+    def aligned(a, b):
+        """두 레코드의 대응 위치마다 (a의 값 용어, b의 값 용어)."""
+        if a[0] is not None and b[0] is not None:
+            return [(a[0][k], b[0][k]) for k in a[0].keys() & b[0].keys()]
+        if a[1] is not None and b[1] is not None:
+            pairs = []
+            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a[1], b=b[1], autojunk=False).get_opcodes():
+                if tag == "equal" or (tag == "replace" and i2 - i1 == j2 - j1):
+                    pairs += zip(a[1][i1:i2], b[1][j1:j2])
+            return pairs
+        return []
+
+    def crossing(used):
+        """(a 레코드의 대상 용어 t1, b 레코드의 값 용어 t2) 또는 None.
+
+        엇갈림: 두 용어가 한 레코드에 함께 나온 적이 없고, 주장이 t1 자리는 a에서, t2 자리는 b에서 가져왔으며
+        a의 t2 자리 값과 b의 t1 자리 값은 둘 다 따로 있는데 주장에 없다."""
+        if any(used <= record[2] for record in records):
+            return None
+        candidates = sorted({i for t in used for i in postings[t]})[:64]
+        for i in candidates:
+            a = records[i]
+            for j in candidates:
+                b = records[j]
+                if i == j or not (used - b[2]) or not (used - a[2]):
+                    continue
+                pairs = aligned(a, b)
+                for p1, (va1, vb1) in enumerate(pairs):
+                    if not vb1 or vb1 & used:
+                        continue
+                    for t1 in sorted(used & va1 - b[2]):
+                        for p2, (va2, vb2) in enumerate(pairs):
+                            if p2 == p1 or not va2 or va2 & used:
+                                continue
+                            for t2 in sorted(used & vb2 - a[2]):
+                                if not postings[t1] & postings[t2]:
+                                    return t1, t2
+        return None
+
+    body = EVIDENCE_TAG_RE.sub(" ", report_text)
+    claims = []
+    for line in body.splitlines():
+        line = re.sub(r"<[^>]+>", " ", line).strip()
+        if (not line or line.startswith("#") or re.fullmatch(r"\*\*[^*]+\*\*:?", line)
+                or "미확인" in line or "미측정" in line):
+            continue
+        for sentence in CLAIM_SPLIT_RE.split(line):
+            used = terms(SIZE_RE.sub(" ", sentence)) & distinct
+            if len(used) < 2:
+                continue
+            crossed = crossing(used)
+            claim = {"claim": sentence.strip()[:160], "terms": sorted(used), "status": "unbound" if crossed else "bound"}
+            if crossed:
+                claim["crossed"] = list(crossed)
+            relation = _claim_relation(sentence)
+            if relation:
+                claim.update(status="review", relation=relation, position="crossed" if crossed else "same-record")
+            claims.append(claim)
+    return {"records": len(records), "claims": claims}
+
+
+def _claim_relation(sentence: str) -> list[str]:
+    """문장의 부정·비교 표현. 위치 대조로 참·거짓을 가릴 수 없는 관계라 사람 검토 대상이다."""
+    text = re.sub(r"(?:다음|아래|위|이|그|별지|별첨|표\s*\d*)\s*(?:와|과)\s*같", " ", sentence.casefold())
+    patterns = (("부정", CLAIM_NEGATION_RE), ("비교", CLAIM_COMPARISON_RE))
+    return [name for name, pattern in patterns if pattern.search(text)]
 
 
 def run_forensic_health_check() -> dict:

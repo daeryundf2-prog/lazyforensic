@@ -12,13 +12,18 @@ C2 분리: 정규식/상수 테이블은 report_patterns.py, 스캔·추출·로
 알려진 한계 (docs/GAPS.md):
 - 해시 grounding 은 파일 단위 집합 비교다. 해시 A를 파일 B 서술에 붙이는
   '해시-파일 결합 오류'는 잡지 못한다.
-- 법령 조문은 korean_law MCP 응답과의 자동 대조가 불가능하다. 출처 표기 없는
-  조문 인용을 경고(WARN)로 알릴 뿐이다. 조문 텍스트 자체의 진위는 검증하지 않는다.
+- 법령 조문은 --law-cache 로 받은 korean_law MCP 응답 캐시의 조문 레코드(법령·시행일·조·항)와만
+  대조한다. 캐시가 없으면 출처 표기 없는 조문 인용을 경고(WARN)로 알릴 뿐이다. 조문 텍스트 자체의
+  진위는 검증하지 않는다.
+- 주장-근거 결합(--morph-grounding/--high-fidelity)은 결론 문장이 한 근거 레코드의 대상에 다른 레코드의
+  값을 엇갈려 붙였는지만 용어 위치로 본다. 부정·비교 문장은 위치로 참·거짓을 가릴 수 없어 판정하지 않고
+  사람 검토(WARN)로 넘긴다. 문장의 의미·결론의 타당성은 판정하지 않는다 — PASS는 자동 검사 범위의 통과다.
 """
 from __future__ import annotations
 import argparse
 import json
 import re
+from zipfile import ZipFile
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +59,7 @@ try:
         _make_statute_pattern,
     )
     from scripts.report_core import (
+        check_claim_binding,
         check_hash_file_binding,
         extract_hashes,
         extract_timestamps,
@@ -63,6 +69,7 @@ try:
         run_forensic_health_check,
         scan_certainty_variants,
         scan_forbidden,
+        unmeasured_placeholders,
     )
 except ImportError:  # scripts/ 가 sys.path 에 직접 있는 경우
     from report_patterns import (
@@ -86,6 +93,7 @@ except ImportError:  # scripts/ 가 sys.path 에 직접 있는 경우
         _make_statute_pattern,
     )
     from report_core import (
+        check_claim_binding,
         check_hash_file_binding,
         extract_hashes,
         extract_timestamps,
@@ -95,17 +103,29 @@ except ImportError:  # scripts/ 가 sys.path 에 직접 있는 경우
         run_forensic_health_check,
         scan_certainty_variants,
         scan_forbidden,
+        unmeasured_placeholders,
     )
+
+
+import law_cache
+import report_docx
+import report_hwpx
+import report_templates
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Report hallucination guard — hard grounding verifier")
-    parser.add_argument("report", nargs="?", default=None, help="Report draft path (.md/.html)")
+    parser.add_argument("report", nargs="?", default=None, help="Report draft path (.md/.html/.docx/.hwpx)")
+    parser.add_argument("--markdown", help="DOCX·HWPX와 대조할 Markdown 초안")
     parser.add_argument("--health-check", action="store_true", help="Run Section 5.1 & 7-8 forensic factuality health check suite")
     parser.add_argument("--evidence", nargs="*", default=[], help="Evidence files (audit json, audit_trail.jsonl, timeline json, etc.) for hash grounding")
     parser.add_argument("--timeline", help="Timeline events.json for timestamp grounding (optional)")
+    parser.add_argument("--template-digest", type=Path, help="양식 본문 대조용 SHA-256 파일")
+    parser.add_argument("--template-source", type=Path,
+                        help="양식 초안을 만든 빈 양식 (.docx/.hwpx). 이름·크기·SHA-256을 기록하고, "
+                             "남은 자리표시자를 양식 원본의 토큰과 삽입된 측정값으로 구별한다")
     parser.add_argument("--claim-ledger", help="Optional path to claim-ledger.md for Section 6 verification")
-    parser.add_argument("--law-cache", help="korean_law MCP 응답 캐시 JSON (법령대조 근거파일, 스켈레톤 — 자동대조 미완성)")
+    parser.add_argument("--law-cache", help="korean_law MCP 응답 캐시 JSON — 역직렬화한 조문 레코드(법령·시행일·조·항)와 인용을 대조")
     parser.add_argument("--allow-historical", action="store_true", help="역사적 부처명 인용 허용 (오류 대신 경고 처리)")
     parser.add_argument("--morph-grounding", action="store_true", help="Kiwi 형태소 기반 증거-보고서 용어 일치도 검증 (Section 5.2)")
     parser.add_argument("--high-fidelity", action="store_true", help="Local High-Fidelity gate: require evidence files and <evidence> tags plus morpheme overlap (no Vertex API)")
@@ -132,12 +152,78 @@ def main(argv=None):
         print(f"[-] Report not found: {report_path}", file=sys.stderr)
         return 2
 
-    text, encoding_used, lossy = read_text_smart(report_path)
-
     errors = []
     warnings = []
+    input_template = None
+    recorded_template = None
+    readers = {".docx": ("WordprocessingML", report_docx.read_docx), ".hwpx": ("OWPML", report_hwpx.read_hwpx)}
+    suffix = report_path.suffix.lower()
+    if suffix in readers:
+        encoding_used, read_document = readers[suffix]
+        fmt = suffix[1:].upper()
+        lossy = False
+        reference = args.template_digest or report_templates.digest_path(report_path)
+        is_form = (args.template_digest is not None or args.template_source is not None or reference.exists()
+                   or report_path.stem == Path(report_templates.OUTPUT_NAME).stem)
+        # 자리표시자 판정 근거: 양식 본문이 '빈 양식 + 측정값'과 일치하면 빈 양식에서 치환되지 않는 토큰만,
+        # 일반 초안은 --evidence의 측정값(파일명 등) 안에 있지 않은 토큰을 본다. 같은 본문의 Markdown 초안은
+        # 본문 동등성 검사일 뿐 면제 근거가 아니다(그 Markdown도 같은 초안이다).
+        residue = None
+        try:
+            if not is_form:
+                with ZipFile(report_path) as package:
+                    is_form = package.comment.endswith(report_templates.FORM_MARKER)
+            if is_form:
+                blank = None
+                if args.template_source is not None:
+                    blank = args.template_source.read_bytes()
+                    input_template = report_templates.input_record(args.template_source, blank)
+                text, matched, recorded_template = report_templates.verify_form(report_path, reference, errors, warnings)
+                if blank is not None:
+                    if recorded_template is None:
+                        warnings.append("대조 파일에 입력 양식 SHA-256이 없어 지정한 빈 양식이 이 초안을 만든 양식인지 확인하지 못함")
+                    if recorded_template not in (None, input_template["sha256"]):
+                        errors.append("지정한 빈 양식(--template-source)이 이 초안을 만든 양식과 다름 (SHA-256 불일치)")
+                    elif matched:
+                        residue = report_templates.template_residue(blank, args.template_source.suffix)
+            elif suffix == ".docx":
+                with ZipFile(report_path) as package:
+                    text = report_templates.form_text(package)
+            else:
+                text = read_document(report_path)
+                with ZipFile(report_path) as package:
+                    report_hwpx.check_preview(package, text, errors)
+            companion = Path(args.markdown) if args.markdown else report_path.with_suffix(".md")
+            if args.markdown or companion.exists():
+                md = companion.read_text(encoding="utf-8-sig")
+                # DOCX Markdown companions describe the main body only, excluding header stories.
+                body = read_document(report_path) if suffix == ".docx" else text
+                if body != report_docx.draft_text(md, docx=suffix == ".docx"):
+                    errors.append(f"{fmt} 본문이 Markdown 초안과 다름 (표·해시·본문 대조)")
+        except report_templates.PACKAGE_ERRORS as exc:
+            text = ""
+            errors.append(f"{fmt} 검증 입력을 읽을 수 없음: {exc}")
+        if residue:
+            errors.append(f"치환되지 않은 자리표시자가 있습니다 (빈 양식에 남은 토큰: {residue[:3]})")
+        elif residue is None and is_form and ("{{" in text or "}}" in text):
+            errors.append("치환되지 않은 자리표시자가 있습니다 — 측정값과 구별하려면 --template-source로 빈 양식을 지정하세요")
+        elif residue is None and (left := unmeasured_placeholders(text, args.evidence, display_name=report_docx.display_value)):
+            errors.append(f"치환되지 않은 자리표시자가 있습니다 ({left[:3]})"
+                          + ("" if args.evidence else " — 측정값(파일명 등)이면 그 값이 든 근거 파일을 --evidence로 지정하세요"))
+    elif args.template_digest or args.template_source:
+        parser.error("--template-digest·--template-source는 DOCX·HWPX 양식 초안에 사용합니다.")
+    elif args.markdown:
+        parser.error("--markdown은 DOCX·HWPX 초안 검증에 사용합니다.")
+    else:
+        try:
+            text, encoding_used, lossy = read_text_smart(report_path)
+        except OSError as exc:
+            text, encoding_used, lossy = "", "unknown", False
+            errors.append(f"보고서를 읽을 수 없음: {exc}")
+
     if lossy:
-        warnings.append(f"보고서 인코딩 판별 실패({encoding_used}) — 치환 문자가 있어 검증 누락 가능")
+        errors.append(f"보고서 전체를 판독할 수 없음 ({encoding_used})")
+        text = ""
 
     # 1) 금지 문구 (직후 부정 문맥은 제외)
     forbidden = scan_forbidden(text)
@@ -176,7 +262,7 @@ def main(argv=None):
     #      위에서 1회 계산한 것을 재사용한다.
     if report_hashes and args.evidence:
         evidence_pairs = load_evidence_hash_file_pairs(args.evidence)
-        for v in check_hash_file_binding(text, evidence_pairs):
+        for v in check_hash_file_binding(text, evidence_pairs, display_name=report_docx.display_value):
             if v.startswith("[SCHEMA-WARN]"):
                 warnings.append(v[len("[SCHEMA-WARN] "):])
             else:
@@ -195,9 +281,10 @@ def main(argv=None):
     future_hits: set[str] = set()
     for line in text.splitlines():
         for ts in extract_timestamps(line):
-            ts_date = ts.split(" ")[0]
             try:
-                is_future = datetime.strptime(ts_date, "%Y-%m-%d").replace(tzinfo=KST) > now
+                # Python 3.10의 fromisoformat은 소수 3·6자리만 받는다 — 나노초·밀리초 표기를 마이크로초로 맞춘다.
+                parsed = re.sub(r"\.(\d+)$", lambda m: "." + m.group(1)[:6].ljust(6, "0"), ts)
+                is_future = datetime.fromisoformat(parsed).replace(tzinfo=KST) > now
             except ValueError:
                 # 월/일 오기(예: 2024-13-45)도 정합성 오류로 본다
                 if ts not in future_hits:
@@ -221,7 +308,9 @@ def main(argv=None):
     #    미확인/미측정 표기가 '있는 줄'의 시각은 건너뛴다 (전역 치환 아닌 per-item 판정).
     if args.timeline:
         try:
-            tl_text, _, _ = read_text_smart(Path(args.timeline))
+            tl_text, enc, partial = read_text_smart(Path(args.timeline))
+            if partial:
+                raise ValueError(f"타임라인 전체를 판독할 수 없음 ({enc})")
             tl_times = set(extract_timestamps(tl_text))
             for line in text.splitlines():
                 if "미확인" in line or "미측정" in line:
@@ -229,8 +318,8 @@ def main(argv=None):
                 orphan_times = [t for t in extract_timestamps(line) if t not in tl_times]
                 if orphan_times:
                     warnings.append(f"타임라인에 없는 시각 {orphan_times[:3]} — 근거 시각만 사용해야 함")
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            errors.append(f"타임라인을 읽을 수 없음: {exc}")
 
     # 5) 법령 환각: 조문 인용이 있으면 korean_law MCP 출처 표기 요구 (자동 대조 불가 → WARN)
     citations = sorted(set(LAW_CITATION_RE.findall(text)))
@@ -238,40 +327,21 @@ def main(argv=None):
         preview = ", ".join(citations[:3]) + (f" 외 {len(citations) - 3}" if len(citations) > 3 else "")
         warnings.append(f"조문 인용({preview})이 있으나 korean_law MCP 출처 표기 없음 — MCP 응답과 대조 전까지 미확인으로 둘 것")
 
-    # 5-0) --law-cache 실대조: korean_law MCP 응답캐시(JSON)를 기반으로 조문 실존 여부를 대조한다.
+    # 5-0) --law-cache 실대조: 역직렬화한 캐시의 조문 레코드(법령·시행일·조·항)와 인용을 구조로 대조한다.
+    law_check = None
     if args.law_cache:
         try:
-            cache_path = Path(args.law_cache)
-            cache_text = cache_path.read_text(encoding="utf-8", errors="replace")
-            json.loads(cache_text)  # 유효한 JSON 형식 검증
-            clean_cache = re.sub(r"\s+", "", cache_text)
+            law_check = law_cache.check(text, Path(args.law_cache), STATUTE_BOUNDS)
+            cache_name = law_check["cache"]
+            by_status: dict[str, list[str]] = {"matched": [], "missing": [], "unconfirmed": []}
+            for item in law_check["citations"]:
+                label = item["citation"] if item["status"] != "unconfirmed" else f"{item['citation']}: {item['reason']}"
+                if label not in by_status[item["status"]]:
+                    by_status[item["status"]].append(label)
 
-            missing_citations = []
-            matched_citations = []
-
-            for cit in citations:
-                clean_cit = re.sub(r"\s+", "", cit)
-                if clean_cit in clean_cache:
-                    matched_citations.append(cit)
-                    continue
-
-                m = re.search(r"제\s*(\d+)\s*(?:조(?:의\s*(\d+))?)", cit)
-                found = False
-                if m:
-                    art_token = f"제{m.group(1)}조"
-                    if m.group(2):
-                        art_token += f"의{m.group(2)}"
-                    if art_token in clean_cache:
-                        found = True
-                if found:
-                    matched_citations.append(cit)
-                else:
-                    missing_citations.append(cit)
-
-            if missing_citations:
-                missing_str = ", ".join(missing_citations)
+            if by_status["missing"]:
                 msg = (
-                    f"조문 인용({missing_str})이 법령 캐시({cache_path.name})에 존재하지 않음 — "
+                    f"조문 인용({', '.join(by_status['missing'])})이 법령 캐시({cache_name})에 존재하지 않음 — "
                     f"원문 대조 전까지 미확인 유지"
                 )
                 # B2-1: 조건부 FAIL 승격 — strict와 함께일 때만 errors, 기본은 WARN 유지(오탐 방지).
@@ -279,8 +349,12 @@ def main(argv=None):
                     errors.append(msg + " — 허위 조문 날조로 차단 (FAIL)")
                 else:
                     warnings.append(msg + " (WARN)")
-            elif matched_citations:
-                # 모든 조문이 캐시와 일치하면 출처 미표기 경고(WARN)를 정상 그라운딩으로 해제
+            if by_status["unconfirmed"]:
+                warnings.append(
+                    f"조문 인용({'; '.join(by_status['unconfirmed'])})을 법령 캐시({cache_name})의 법령·판본·항까지 "
+                    "특정하지 못함 — 원문 대조 전까지 미확인 유지 (WARN)")
+            if by_status["matched"] and not by_status["missing"] and not by_status["unconfirmed"]:
+                # 모든 조문이 캐시 레코드와 일치하면 출처 미표기 경고(WARN)를 정상 그라운딩으로 해제
                 # 단, --strict에서는 인간 대조를 위해 WARN 유지(오탐 방지).
                 if not getattr(args, "strict", False):
                     warnings = [w for w in warnings if not ("조문 인용" in w and "korean_law MCP 출처 표기 없음" in w)]
@@ -422,12 +496,16 @@ def main(argv=None):
             errors.append("[High-Fidelity Grounding 위반] 증거 기반 사실관계를 뒷받침하는 <evidence> 원문 인용 태그가 없습니다.")
 
     # 5-6) Kiwi 형태소 기반 포렌식 그라운딩 검증 (Section 5.2 & 4.2)
+    #      + 주장-근거 레코드 결합: 용어가 증거에 '있다'는 것만으로는 결론의 대상·값이 맞다는 근거가 아니다.
+    claim_binding = None
     if (args.morph_grounding or args.high_fidelity) and args.evidence:
         try:
-            from scripts.korean_morph_forensic import calculate_forensic_grounding
+            from scripts.korean_morph_forensic import (FORENSIC_PROCEDURAL_TERMS, calculate_forensic_grounding,
+                                                       extract_forensic_morphemes)
         except ImportError:
             try:
-                from korean_morph_forensic import calculate_forensic_grounding
+                from korean_morph_forensic import (FORENSIC_PROCEDURAL_TERMS, calculate_forensic_grounding,
+                                                   extract_forensic_morphemes)
             except ImportError:
                 calculate_forensic_grounding = None
 
@@ -455,6 +533,24 @@ def main(argv=None):
                         f"포렌식 형태소 그라운딩 미달 ({grounding_res['grounding_score']*100:.1f}% < {int(thresh*100)}%): "
                         f"증거에 없는 추정 용어 다수 {grounding_res['unsupported_terms'][:5]}"
                     )
+                    if args.high_fidelity:
+                        errors.append(f"[High-Fidelity Grounding 위반] {msg}")
+                    else:
+                        warnings.append(msg)
+                claim_binding = check_claim_binding(eval_target, args.evidence, extract_forensic_morphemes,
+                                                    FORENSIC_PROCEDURAL_TERMS)
+                for claim in claim_binding["claims"]:
+                    if claim["status"] == "review":
+                        # 부정·비교: 같은 레코드 용어여도 거짓일 수 있고 엇갈린 용어여도 참일 수 있다.
+                        warnings.append(
+                            f"주장-근거 결합 판정 불가(사람 검토): '{claim['claim'][:60]}' — {'·'.join(claim['relation'])} "
+                            "표현이 있어 용어 위치만으로 참·거짓을 가릴 수 없음. 근거 레코드와 대조해 사람이 확인할 것")
+                        continue
+                    if claim["status"] != "unbound":
+                        continue
+                    subject, value = claim["crossed"]
+                    msg = (f"주장-근거 결합 불일치: '{claim['claim'][:60]}' — '{subject}'의 근거 레코드에는 그 자리에 다른 값이 "
+                           f"있는데 다른 레코드의 '{value}'를 붙임. 대상·속성·값을 같은 레코드에서 확인하거나 사람 검토 전까지 결론에서 뺄 것")
                     if args.high_fidelity:
                         errors.append(f"[High-Fidelity Grounding 위반] {msg}")
                     else:
@@ -488,6 +584,14 @@ def main(argv=None):
         "warnings": warnings,
         "verdict": "FAIL" if errors else ("WARN" if warnings else "PASS"),
     }
+    if input_template is not None:
+        result["input_template"] = input_template
+    if recorded_template is not None:
+        result["recorded_template_sha256"] = recorded_template
+    if law_check is not None:
+        result["law_cache"] = law_check
+    if claim_binding is not None:
+        result["claim_binding"] = claim_binding
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -506,7 +610,8 @@ def main(argv=None):
             if args.strict:
                 print(f"[FAIL] --strict 모드: 경고가 감지되어 차단합니다.", file=sys.stderr)
         else:
-            print("[PASS] 할루시네이션 검증 통과 — 근거 없는 금지 문구/해시 없음")
+            print("[PASS] 할루시네이션 검증 통과 — 자동 검사 범위(금지 문구·근거 해시·인용 원문·용어와 근거 레코드의 결합) "
+                  "안에서 문제 없음. 결론의 의미·타당성은 판정하지 않으므로 사람이 검토한다")
 
     if errors or (args.strict and warnings):
         return 1
