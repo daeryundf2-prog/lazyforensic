@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added — hypercore 아이디어 이식: 대량 수집 게이트, 스킬 계약 틀
+
+- `contracts/collection-gate.md`, `scripts/collection_gate.py`: 항목 상한 50, 범위 한 줄 확인, 초당 1요청·429 백오프, robots 판정 함수. `scripts/osint_username.py`(`--scope` 필수, 닉네임 50개 상한, 호출 간 1초, 두 번째 429면 `fetched_partial`)와 `scripts/archive_survey.py`(폴더 스캔 50개 상한, `skipped` 기록)에 실제 강제. robots.txt와 sherlock 내부 속도는 강제하지 못한다.
+- `contracts/skill-contract.md`와 `skills/*/SKILL.md` 17종의 `## 계약` 절(Intent/Scope/Evidence/Stop + 긍정·부정·경계 예시).
+- `NOTICE`: hypercore(MIT, alpoxdev) 항목과 출처 SHA.
+- `test/test_collection_gate.py` 12건 추가, `test/test_forensic_tools2.py`의 osint 테스트에 `--scope` 반영.
+
 ## v1.7.2
 
 GPT 4·5차 적대적 리뷰(D21, D24) 수정판이다. **동작 변경:** 인코딩 선언이 없는 짧은 CP949 한글 줄은 EUC-JP·Big5로도 읽혀 키워드 적중이 '후보'로 남고 검색은 '부분 완료'가 된다. 사건 단위로 `LAZYFORENSIC_KEYWORD_ENCODING=cp949`(또는 `--keyword-encoding cp949`)를 지정하면 운영자 지정 코덱으로 기록되고 확정 적중이 된다.

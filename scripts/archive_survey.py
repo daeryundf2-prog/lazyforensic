@@ -22,6 +22,9 @@ zip/tar 계열을 추출하지 않고 내부만 조사한다:
   크기를 대리값으로 쓴다 — .tar(비압축)에서는 ratio가 ~1이라
   오탐이 없고, .tar.gz에서만 의미 있는 신호가 된다.
 - RAR/7z는 미지원 (외부 도구 영역 — 7z/unar 필요).
+- 폴더 스캔은 아카이브 50개까지만 처리하고 나머지는 skipped로 기록한다
+  (대량 수집 게이트 — contracts/collection-gate.md, 출처 hypercore MIT, NOTICE).
+  네트워크를 쓰지 않으므로 상한만 적용한다. 50개 초과 폴더는 나눠서 실행.
 - '악성 여부'가 아니라 '수동 확인 필요 신호'만 출력한다.
 """
 from __future__ import annotations
@@ -39,6 +42,9 @@ from xml.parsers import expat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from console_json import print_json  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import collection_gate as gate  # noqa: E402
 
 ARCHIVE_EXTS = {".zip", ".jar", ".hwpx", ".docx", ".xlsx", ".pptx"}
 TAR_EXTS = {".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tar.xz"}
@@ -315,14 +321,21 @@ def unreadable(rec: dict) -> bool:
     return bool(rec.get("error")) or rec.get("status") == "failed"
 
 
-def scan(root: Path, files: list[Path] | None = None) -> list[dict]:
-    """확장자로 고른 후보마다 기록을 하나씩 남긴다. 읽지 못한 후보도 error와 함께 남긴다."""
+def scan(root: Path, files: list[Path] | None = None, max_items: int = gate.ITEM_CAP,
+         skipped: list[str] | None = None) -> list[dict]:
+    """확장자로 고른 후보마다 기록을 하나씩 남긴다. 읽지 못한 후보도 error와 함께 남긴다.
+    후보는 max_items(최대 50)개까지 처리하고 초과분 경로는 skipped에 추가한다."""
+    max_items = min(max_items, gate.ITEM_CAP)
     sig = _sig_mod()
     if files is None:
         files = sorted(p for p in root.rglob("*") if p.is_file())
     out = []
     for p in files:
         if "__pycache__" in p.parts or not is_candidate(p):
+            continue
+        if len(out) >= max_items:
+            if skipped is not None:
+                skipped.append(str(p))
             continue
         is_zip = zipfile.is_zipfile(p) or p.suffix.lower() in ARCHIVE_EXTS
         out.append(audit_zip(p, sig) if is_zip else audit_tar(p, sig))
@@ -336,8 +349,9 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     target = Path(args.target)
+    skipped: list[str] = []
     if target.is_dir():
-        records = scan(target)
+        records = scan(target, skipped=skipped)
     elif target.is_file():
         records = [audit_archive(target)]
     else:
@@ -347,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     flagged = [m for r in records for m in r.get("members", []) if m["flags"]]
     if args.json:
         print_json({"archives": len(records), "flagged_members": len(flagged),
-                          "records": records}, indent=2)
+                    "skipped": skipped, "records": records}, indent=2)
     else:
         for r in records:
             if "error" in r:
@@ -358,6 +372,8 @@ def main(argv: list[str] | None = None) -> int:
             for m in r["members"]:
                 if m["flags"]:
                     print(f"  ⚠ {m['name']} — {', '.join(m['flags'])}")
+        if skipped:
+            print(f"[게이트] 상한 {gate.ITEM_CAP}개 초과로 {len(skipped)}개 건너뜀 — 하위 폴더로 나눠 다시 실행")
     return 1 if flagged else 0
 
 

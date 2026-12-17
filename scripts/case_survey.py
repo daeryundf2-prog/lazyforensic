@@ -205,10 +205,11 @@ def survey(root: Path, keywords: list[str], run_stt: bool, case_id=None, evidenc
 
     def step_archives():
         mod = _load("archive_survey")
-        records = mod.scan(root, files=all_files)
+        skipped: list[str] = []
+        records = mod.scan(root, files=all_files, skipped=skipped)
         flagged = [m for r in records for m in r.get("members", []) if m["flags"]]
         return {"archives": len(records), "unreadable": sum(1 for r in records if mod.unreadable(r)),
-                "flagged_members": len(flagged), "records": records}
+                "flagged_members": len(flagged), "skipped": skipped, "records": records}
     report["steps"]["archives"] = _run_step("archives", step_archives)
 
     def step_pdf():
